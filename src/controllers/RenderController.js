@@ -58,7 +58,14 @@ async function renderVideo(expressApp, data) {
 
 	const cluster = await Cluster.launch({
 		concurrency: config.rendering.concurrencyMode,
-		maxConcurrency: totalChunks + 1,
+		// Serial by default (config.rendering.maxConcurrency = 1). Running
+		// every chunk's NVENC encoder concurrently on one L4 made all
+		// video chunks fail at once; see config.js. Capped at totalChunks+1
+		// so a higher override can't over-subscribe the queue.
+		maxConcurrency: Math.min(
+			config.rendering.maxConcurrency,
+			totalChunks + 1,
+		),
 		timeout,
 		puppeteerOptions: {
 			headless: true,
@@ -66,6 +73,22 @@ async function renderVideo(expressApp, data) {
 			protocolTimeout: timeout,
 			ignoreHTTPSErrors: true,
 			args: [
+				// Map the licensed render host to loopback so Chrome believes
+				// it's on the licensed origin (Rendley validates
+				// window.location.hostname) while the page is still served by
+				// this container's own Express server. No DNS / public domain
+				// needed. See config.renderHost.
+				`--host-resolver-rules=MAP ${config.renderHost} 127.0.0.1`,
+				// Treat the (http) render origin as a SECURE CONTEXT. WebCodecs
+				// `VideoEncoder` only exists in secure contexts (https or
+				// localhost); because we serve the page as
+				// http://<renderHost>:<port> (renderHost is the licensed
+				// domain, not localhost), VideoEncoder would otherwise be
+				// undefined and every video chunk fails with
+				// "ReferenceError: VideoEncoder is not defined". This flag
+				// makes isSecureContext true for that exact origin so the
+				// WebCodecs hardware (NVENC) encode path is available.
+				`--unsafely-treat-insecure-origin-as-secure=http://${config.renderHost}:${config.port}`,
 				"--use-gl=angle",
 				"--use-angle=gl-egl",
 				"--ignore-certificate-errors",
@@ -83,7 +106,18 @@ async function renderVideo(expressApp, data) {
 				"--disable-background-timer-throttling",
 				"--disable-renderer-backgrounding",
 				"--disable-backgrounding-occluded-windows",
-				"--disable-software-rasterizer",
+				// `--disable-software-rasterizer` removed (was here): on Cloud
+				// Run GPU instances, Chrome falls back to SwiftShader when
+				// EGL can't find the NVIDIA driver. Keeping the flag turned
+				// any EGL setup failure into a hard SIGSEGV during WebGL
+				// context creation — observed as a "Target closed" protocol
+				// error after a 5-minute waitForFunction timeout, with zero
+				// page-side console output reaching the host. With this flag
+				// gone Chrome stays alive; if the NVIDIA driver path is
+				// wired (LD_LIBRARY_PATH=/usr/local/nvidia/lib64 in the
+				// Dockerfile) the L4 still does the work, otherwise we
+				// render on SwiftShader and at least the pipeline produces
+				// an MP4 instead of nothing.
 				"--disable-gpu-vsync",
 				"--enable-oop-rasterization",
 			],
@@ -239,13 +273,44 @@ async function renderVideo(expressApp, data) {
 			}
 		});
 
-		const pageUrl = `http://localhost:${config.port}/renderer/${randomId}/${index}`;
+		const pageUrl = `http://${config.renderHost}:${config.port}/renderer/${randomId}/${index}`;
 		console.log(`[CLUSTER ${index}] Page URL: ${pageUrl}`);
-		await page.goto(pageUrl, { waitUntil: "domcontentloaded" });
 
-		await page.waitForFunction(() => typeof window.exportVideo === "function", {
-			timeout: timeout,
-		});
+		// Unfiltered page-side console forwarder + page error / failed
+		// request handlers. The existing handler at the top of cluster.task
+		// has elaborate filtering by consoleLogLevel and only fires for
+		// %c-prefixed messages — useful upstream, useless when the page
+		// itself is silently crashing. This forwards EVERYTHING so
+		// in-browser failures (license rejection, asset CDN errors, GL
+		// context creation failures, deserialize crashes) surface.
+		page.on("console", (msg) => console.log(`[CLUSTER ${index}] PAGE:${msg.type()}:`, msg.text()));
+		page.on("pageerror", (err) => console.error(`[CLUSTER ${index}] PAGE ERROR:`, err.message));
+		page.on("requestfailed", (req) =>
+			console.error(`[CLUSTER ${index}] REQUEST FAILED:`, req.url(), req.failure()?.errorText),
+		);
+
+		console.log(`[CLUSTER ${index}] page.goto starting at`, Date.now());
+		try {
+			await page.goto(pageUrl, { waitUntil: "domcontentloaded" });
+		} catch (err) {
+			console.error(`[CLUSTER ${index}] page.goto threw:`, err.message);
+			throw err;
+		}
+		console.log(`[CLUSTER ${index}] page.goto done at`, Date.now(), "waitForFunction(exportVideo) starting");
+
+		try {
+			await page.waitForFunction(() => typeof window.exportVideo === "function", {
+				timeout: timeout,
+			});
+		} catch (err) {
+			// Most commonly this throws "Target closed" — meaning Chrome
+			// crashed during init (typically GPU driver issue). The page
+			// error / requestfailed handlers above will have logged the
+			// real cause by now.
+			console.error(`[CLUSTER ${index}] waitForFunction(exportVideo) threw:`, err.message);
+			throw err;
+		}
+		console.log(`[CLUSTER ${index}] waitForFunction(exportVideo) done at`, Date.now());
 
 		await page.exposeFunction("prepareBuffer", (size) => {
 			buffer = new Uint8Array(size);
@@ -256,9 +321,17 @@ async function renderVideo(expressApp, data) {
 			cursor += data.length;
 		});
 
-		const result = await page.evaluate(async () => {
-			return await window.exportVideo();
-		});
+		console.log(`[CLUSTER ${index}] starting page.evaluate(exportVideo)`);
+		let result;
+		try {
+			result = await page.evaluate(async () => {
+				return await window.exportVideo();
+			});
+			console.log(`[CLUSTER ${index}] page.evaluate returned`, JSON.stringify(result));
+		} catch (err) {
+			console.error(`[CLUSTER ${index}] page.evaluate threw:`, err.message, err.stack);
+			throw err;
+		}
 
 		//await new Promise((resolve) => setTimeout(resolve, 2000000));
 

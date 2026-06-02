@@ -214,7 +214,19 @@ function getRenderView({ data, from, to, exportType, excludeClipTypes }) {
       engine.getSettings().setEncoderPreferredAcceleration("${config.rendering.preferredEncodingAcceleration}"); 
 
       window.exportVideo = async () => {
-        const exportResult = await engine.export({ from: ${from}, to: ${to}, type: "${exportType}" });
+        let exportResult;
+        try {
+          exportResult = await engine.export({ from: ${from}, to: ${to}, type: "${exportType}" });
+        } catch (err) {
+          // Surface the REAL encoder error. The cluster's page.evaluate
+          // otherwise only sees "undefined undefined" because the thrown
+          // value isn't an Error instance. Stringify everything we can.
+          const detail = (err && (err.message || err.name)) ||
+            (typeof err === "string" ? err : "") ||
+            (() => { try { return JSON.stringify(err, Object.getOwnPropertyNames(Object(err))); } catch { return String(err); } })();
+          console.error("[EXPORT_ERROR]", "type=${exportType}", "detail=", detail);
+          throw new Error("engine.export failed (type=${exportType}): " + detail);
+        }
      
         if (exportResult !== null)
         {
