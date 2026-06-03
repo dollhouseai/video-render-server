@@ -19,7 +19,34 @@ const app = express();
 // realistic project without inviting abuse. POST callers that exceed
 // this should fail loudly (413) rather than silently truncate.
 app.use(express.json({ limit: "10mb" }));
-app.use("/videos", express.static(path.join(__dirname, "../videos")));
+// Serve rendered mp4s with CHUNKED transfer-encoding, NOT
+// express.static. Cloud Run caps a buffered (Content-Length) HTTP/1
+// response at 32 MiB — and express.static/res.sendFile always set
+// Content-Length — so a full-length mp4 returned 500 ("Response size
+// was too large"). Per Cloud Run's limits, the cap does NOT apply to
+// `Transfer-Encoding: chunked` / streamed responses. Piping a read
+// stream WITHOUT setting Content-Length makes Node use chunked
+// encoding, lifting the cap with no HTTP/2 needed. No Range support
+// (the caller fetches the whole file once), which is what lets us
+// omit Content-Length.
+app.get("/videos/:name", (req, res) => {
+	const fs = require("fs");
+	// Guard against path traversal — only a bare filename is allowed.
+	const name = path.basename(req.params.name);
+	const full = path.join(__dirname, "../videos", name);
+	fs.stat(full, (err) => {
+		if (err) return res.status(404).send("Not found");
+		res.setHeader(
+			"Content-Type",
+			name.endsWith(".webm") ? "video/webm" : "video/mp4",
+		);
+		// Intentionally NO Content-Length → Node emits Transfer-Encoding:
+		// chunked → Cloud Run's 32 MiB buffered-response cap does not apply.
+		const stream = fs.createReadStream(full);
+		stream.on("error", () => res.destroy());
+		stream.pipe(res);
+	});
+});
 app.use("/", express.static(path.join(__dirname, "../public")));
 
 // Routes
