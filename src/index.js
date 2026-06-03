@@ -200,8 +200,22 @@ function sweepEphemeral() {
 setInterval(sweepEphemeral, SWEEP_INTERVAL_MS).unref();
 
 // Comment/Remove this for HTTPS
-app.listen(config.port, () => {
+app.listen(config.port, async () => {
 	console.log(`Server is running on port ${config.port}`);
+
+	// Eager pre-warm: launch Chrome + register the renderer route BEFORE
+	// the first POST arrives. Subsequent renders then skip the ~10-30s
+	// Chrome/cluster boot tax entirely (the dominant cost for short
+	// clips). renderVideo() awaits the same clusterPromise so a request
+	// arriving mid-init still works — it just blocks until cluster is up.
+	try {
+		await RenderController.initCluster(app);
+		console.log("Render cluster ready.");
+	} catch (err) {
+		console.error("initCluster failed:", err);
+		// Don't crash the server: /diag/* endpoints stay useful for triage,
+		// and renderVideo() will surface the same error on first POST.
+	}
 });
 
 /* Alternative for SSL Server
@@ -222,7 +236,7 @@ async function handleRender(req, res, data) {
 	const startTime = performance.now();
 
 	try {
-		const filePath = await RenderController.renderVideo(app, data);
+		const filePath = await RenderController.renderVideo(data);
 		const duration = (performance.now() - startTime) / 1000;
 
 		res.send(RenderCompletedView({ filePath, duration }));
